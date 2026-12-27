@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;">
+<title></title>
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable", "Segoe UI", sans-serif;
+  }
+  .portal {
+    position: fixed;
+    top: 0;
+    right: 0;
+    width: 176px;
+    height: 158px;
+    border-bottom-left-radius: 158px;
+    background: radial-gradient(circle at 86% 18%, rgba(56, 189, 248, 0.28), rgba(11, 15, 28, 0.88) 72%);
+    border-left: 1.5px solid rgba(56, 189, 248, 0.42);
+    border-bottom: 1.5px solid rgba(56, 189, 248, 0.42);
+    box-shadow: -8px 10px 30px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: flex-start;
+    padding: 20px 18px 0 0;
+    gap: 7px;
+    color: #f8fafc;
+    opacity: 0;
+    transform: translate(18px, -18px) scale(0.92);
+    transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.22, 1.15, 0.36, 1),
+                background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+  .portal.show {
+    opacity: 0.92;
+    transform: translate(0, 0) scale(1);
+  }
+  .portal.hot {
+    opacity: 1;
+    transform: translate(0, 0) scale(1.04);
+    background: radial-gradient(circle at 86% 18%, rgba(16, 185, 129, 0.42), rgba(9, 17, 30, 0.94) 72%);
+    border-color: rgba(52, 211, 153, 0.85);
+    box-shadow: -10px 12px 36px rgba(16, 185, 129, 0.32);
+  }
+  .portal.sent {
+    opacity: 1;
+    background: radial-gradient(circle at 86% 18%, rgba(16, 185, 129, 0.52), rgba(6, 24, 24, 0.95) 72%);
+    border-color: #10b981;
+  }
+  .ad-ic {
+    width: 34px;
+    height: 34px;
+    filter: drop-shadow(0 2px 10px rgba(56, 189, 248, 0.45));
+    transition: transform 0.2s ease;
+  }
+  .portal.hot .ad-ic { transform: scale(1.12); }
+  .lbl {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    text-align: right;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+  }
+  .sub {
+    font-size: 10.5px;
+    color: rgba(226, 232, 240, 0.82);
+    text-align: right;
+  }
+  .pbar {
+    width: 106px;
+    height: 4px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.16);
+    overflow: hidden;
+    margin-top: 2px;
+    display: none;
+  }
+  .pbar.on { display: block; }
+  .pbar i {
+    display: block;
+    height: 100%;
+    width: 6%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #38bdf8, #34d399);
+    transition: width 0.14s linear;
+  }
+</style>
+</head>
+<body>
+<div id="portal" class="portal">
+  <svg class="ad-ic" viewBox="0 0 64 64" fill="none">
+    <path d="M 16.57 51.40 A 24 24 0 1 1 47.43 51.40" stroke="#38bdf8" stroke-width="5.4" stroke-linecap="round"/>
+    <path d="M 21.39 45.65 A 16.5 16.5 0 1 1 42.61 45.65" stroke="#38bdf8" stroke-width="5.4" stroke-linecap="round"/>
+    <path d="M 26.22 39.90 A 9 9 0 1 1 37.78 39.90" stroke="#38bdf8" stroke-width="5.4" stroke-linecap="round"/>
+    <circle cx="32" cy="33" r="4" fill="#38bdf8"/>
+  </svg>
+  <div id="lbl" class="lbl">Telefona Fırlat</div>
+  <div id="sub" class="sub">Buraya bırak</div>
+  <div id="pbar" class="pbar"><i id="pfill"></i></div>
+</div>
+
+<script>
+(() => {
+  const portal = document.getElementById('portal');
+  const lbl = document.getElementById('lbl');
+  const sub = document.getElementById('sub');
+  const pbar = document.getElementById('pbar');
+  const pfill = document.getElementById('pfill');
+  let dragDepth = 0;
+
+  document.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    portal.classList.add('show', 'hot');
+    lbl.textContent = 'Bırak · Gönder';
+    sub.textContent = 'Telefona anında gider';
+    window.aero.cornerDragActive(true);
+  });
+
+  document.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+
+  document.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      portal.classList.remove('hot');
+      lbl.textContent = 'Telefona Fırlat';
+      sub.textContent = 'Buraya bırak';
+      window.aero.cornerDragActive(false);
+    }
+  });
+
+  document.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    const paths = [];
+    for (const f of e.dataTransfer.files || []) {
+      const p = window.aero.getPathForFile(f);
+      if (p) paths.push(p);
+    }
+    portal.classList.remove('hot');
+    window.aero.cornerDragActive(false);
+    if (paths.length) {
+      portal.classList.add('show', 'sent');
+      lbl.textContent = 'Gönderiliyor…';
+      sub.textContent = 'Lütfen bekle';
+      window.aero.cornerDropFiles(paths);
+    }
+  });
+
+  window.aero.onCornerEvent((ev) => {
+    if (ev.type === 'open') {
+      portal.classList.remove('sent');
+      pbar.classList.remove('on');
+      if (ev.deviceName) sub.textContent = ev.deviceName + ' hazır';
+      else sub.textContent = 'Buraya bırak';
+      lbl.textContent = 'Telefona Fırlat';
+      requestAnimationFrame(() => portal.classList.add('show'));
+    } else if (ev.type === 'busy') {
+      portal.classList.remove('sent');
+      portal.classList.add('show', 'hot');
+      lbl.textContent = ev.label || 'Hazırlanıyor…';
+      sub.textContent = ev.sub || 'Lütfen bekle';
+      if (typeof ev.pct === 'number') {
+        pbar.classList.add('on');
+        pfill.style.width = Math.max(4, Math.min(100, ev.pct)) + '%';
+      }
+    } else if (ev.type === 'sent') {
+      portal.classList.remove('hot');
+      portal.classList.add('show', 'sent');
+      pbar.classList.remove('on');
+      lbl.textContent = ev.label || (ev.count > 1 ? `${ev.count} öğe gitti ✓` : 'Gönderildi ✓');
+      sub.textContent = ev.sub || 'Telefonunda hazır';
+    } else if (ev.type === 'close') {
+      dragDepth = 0;
+      pbar.classList.remove('on');
+      portal.classList.remove('show', 'hot', 'sent');
+    }
+  });
+})();
+</script>
+</body>
+</html>

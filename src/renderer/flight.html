@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;">
+<title></title>
+<style>
+  html, body, canvas {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const sprites = new Map();
+  let sparks = [];
+  let running = false;
+  let audioCtx = null;
+
+  function playSound(kind) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      if (kind === 'land') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(760, now);
+        osc.frequency.exponentialRampToValueAtTime(360, now + 0.16);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.15, now + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc.start(now); osc.stop(now + 0.24);
+      } else if (kind === 'send') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(340, now);
+        osc.frequency.exponentialRampToValueAtTime(920, now + 0.18);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.12, now + 0.025);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc.start(now); osc.stop(now + 0.24);
+      } else if (kind === 'url') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(540, now);
+        osc.frequency.setValueAtTime(810, now + 0.075);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.11, now + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.20);
+        osc.start(now); osc.stop(now + 0.22);
+      } else if (kind === 'clip') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(640, now);
+        osc.frequency.exponentialRampToValueAtTime(880, now + 0.09);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.09, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+        osc.start(now); osc.stop(now + 0.15);
+      } else if (kind === 'tick') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(1450, now);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+        osc.start(now); osc.stop(now + 0.05);
+      }
+    } catch {}
+  }
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(window.innerWidth * dpr);
+    canvas.height = Math.round(window.innerHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  function sideX(side, w) {
+    if (side === 'left') return w * 0.16;
+    if (side === 'center') return w * 0.5;
+    return w * 0.84;
+  }
+
+  function loadImg(dataUrl) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    });
+  }
+
+  function ensureLoop() {
+    if (!running) {
+      running = true;
+      requestAnimationFrame(tick);
+    }
+  }
+
+  function spawnArrivalSparks(x, y, a1, a2) {
+    for (let i = 0; i < 18; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 1.6 + Math.random() * 4.4;
+      sparks.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd * 0.7 + 0.6,
+        life: 1,
+        r: 2 + Math.random() * 2.6,
+        c: i % 2 === 0 ? a2 : a1,
+      });
+    }
+  }
+
+  function roundedImage(img, x, y, w, h, r, rot, alpha, glowColor, sheenPhase, label, isVideo) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y);
+    ctx.rotate((rot * Math.PI) / 180);
+
+    if (glowColor) {
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = 26;
+    }
+
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -h / 2, w, h, r);
+    ctx.fillStyle = '#0f121d';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -h / 2, w, h, r);
+    ctx.clip();
+    if (img) {
+      const iw = img.naturalWidth || img.width || 1;
+      const ih = img.naturalHeight || img.height || 1;
+      const scale = Math.max(w / iw, h / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+    } else {
+      const bg = ctx.createLinearGradient(-w / 2, -h / 2, w / 2, h / 2);
+      bg.addColorStop(0, 'rgba(30, 41, 59, 0.96)');
+      bg.addColorStop(1, 'rgba(15, 23, 42, 0.98)');
+      ctx.fillStyle = bg;
+      ctx.fillRect(-w / 2, -h / 2, w, h);
+
+      const ext = (label || 'DOSYA').slice(0, 6);
+      const badgeText = isVideo ? `▶ ${ext}` : ext;
+      const fontSize = Math.max(11, Math.round(w * 0.14));
+      ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
+      ctx.fillText(badgeText, 0, 0);
+    }
+    // Yumuşak cam yansıması
+    if (sheenPhase > 0 && sheenPhase < 1) {
+      const sx = -w + sheenPhase * (w * 2.6);
+      const g = ctx.createLinearGradient(sx - 40, -h / 2, sx + 40, h / 2);
+      g.addColorStop(0, 'rgba(255,255,255,0)');
+      g.addColorStop(0.5, 'rgba(255,255,255,0.28)');
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(-w / 2, -h / 2, w, h);
+    }
+    ctx.restore();
+
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -h / 2, w, h, r);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function easeOutQuint(t) { return 1 - Math.pow(1 - t, 5); }
+  function easeInOutCubic(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+
+  function tick(now) {
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      resize();
+    }
+    ctx.clearRect(0, 0, W, H);
+
+    for (const [fid, s] of Array.from(sprites.entries())) {
+      // 15 sn'den fazla takılı kalan sprite'ı otomatik temizle
+      if (s.mode === 'live' && now - s.updatedAt > 15000) {
+        sprites.delete(fid);
+        continue;
+      }
+
+      const cfg = s.cfg;
+      const cardW = 188 * (cfg.scale || 1);
+      const cardH = 224 * (cfg.scale || 1);
+
+      if (s.mode === 'live') {
+        // Yumuşak yaylı takip (jitter engeller)
+        s.sp += (s.p - s.sp) * 0.36;
+        s.sx += (s.x - s.sx) * 0.36;
+        s.sr += (s.r - s.sr) * 0.36;
+
+        const baseX = sideX(cfg.phoneSide, W);
+        const cx = baseX + (s.sx - 0.5) * 260;
+        const p = Math.max(0, Math.min(1.4, s.sp));
+        const cy = H + cardH / 2 - p * (cardH * 0.92);
+        s.lastPos = { x: cx, y: cy, w: cardW, h: cardH, rot: s.sr * 0.48 };
+
+        if (p > 0.02) {
+          const grad = ctx.createRadialGradient(cx, H, 10, cx, H, 190);
+          grad.addColorStop(0, cfg.a2 + 'aa');
+          grad.addColorStop(0.5, cfg.a1 + '44');
+          grad.addColorStop(1, 'transparent');
+          ctx.fillStyle = grad;
+          ctx.fillRect(cx - 210, H - 150, 420, 150);
+        }
+
+        roundedImage(s.img, cx, cy, cardW, cardH, 22, s.sr * 0.48, 1, p >= 0.3 ? cfg.a2 : cfg.a1, 0, s.label, s.video);
+      } else if (s.mode === 'cancel') {
+        const t = Math.min(1, (now - s.t0) / 260);
+        const cx = s.start.x;
+        const cy = s.start.y + easeInOutCubic(t) * (H + cardH - s.start.y);
+        roundedImage(s.img, cx, cy, cardW, cardH, 22, s.start.rot * (1 - t), 1 - t, cfg.a1, 0, s.label, s.video);
+        if (t >= 1) sprites.delete(fid);
+      } else if (s.mode === 'fly') {
+        const dur = 660 * (cfg.speed || 1);
+        const t = Math.min(1, (now - s.t0) / dur);
+        const u = easeOutQuint(t);
+
+        const p0 = s.start;
+        const p2 = cfg.target || { x: W / 2, y: 28 };
+        const arcBoost = 195 * (cfg.arc || 1);
+        const p1 = {
+          x: (p0.x + p2.x) / 2 + (s.drift || 0) * 140,
+          y: Math.min(p0.y, p2.y) - arcBoost * 0.35 + (H * 0.16),
+        };
+
+        const inv = 1 - u;
+        const x = inv * inv * p0.x + 2 * inv * u * p1.x + u * u * p2.x;
+        const y = inv * inv * p0.y + 2 * inv * u * p1.y + u * u * p2.y;
+        // Kalkışta hafif büyüme, adaya yaklaşırken aerodinamik küçülme
+        const pop = Math.sin(Math.min(1, t / 0.25) * Math.PI) * 0.06;
+        const scale = Math.max(0.14, 1 + pop - 0.84 * Math.pow(u, 1.25));
+        const w = cardW * scale;
+        const h = cardH * scale;
+        const rot = (s.start.rot || 0) * (1 - u) + Math.sin(u * Math.PI) * (p0.x > p2.x ? -13 : 13);
+        const alpha = t > 0.85 ? Math.max(0, 1 - (t - 0.85) / 0.15) : 1;
+
+        s.trail.unshift({ x, y, w, h });
+        if (s.trail.length > 8) s.trail.pop();
+
+        for (let i = s.trail.length - 1; i >= 1; i--) {
+          const tr = s.trail[i];
+          const ta = ((1 - i / s.trail.length) * 0.22) * alpha;
+          const rad = Math.max(8, tr.w * 0.46);
+          const g = ctx.createRadialGradient(tr.x, tr.y, 2, tr.x, tr.y, rad);
+          g.addColorStop(0, i % 2 ? cfg.a2 : cfg.a1);
+          g.addColorStop(1, 'transparent');
+          ctx.save();
+          ctx.globalAlpha = ta;
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(tr.x, tr.y, rad, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        roundedImage(s.img, x, y, w, h, Math.max(8, 22 * scale), rot, alpha, cfg.a2, t * 1.4, s.label, s.video);
+
+        if (!s.nearSent && t >= 0.72) {
+          s.nearSent = true;
+          window.aero.flightNear(fid);
+        }
+        if (t >= 1) {
+          spawnArrivalSparks(p2.x, p2.y + 8, cfg.a1, cfg.a2);
+          sprites.delete(fid);
+          window.aero.flightArrived(fid);
+        }
+      } else if (s.mode === 'send-out') {
+        const dur = 520 * (cfg.speed || 1);
+        const t = Math.min(1, (now - s.t0) / dur);
+        const u = easeInOutCubic(t);
+
+        const p0 = s.start;
+        const p2 = s.target;
+        const p1 = { x: W * 0.65, y: H * 0.42 };
+        const inv = 1 - u;
+        const x = inv * inv * p0.x + 2 * inv * u * p1.x + u * u * p2.x;
+        const y = inv * inv * p0.y + 2 * inv * u * p1.y + u * u * p2.y;
+        const scale = 0.56 + 0.36 * Math.sin(u * Math.PI) - 0.14 * u;
+        const w = cardW * scale;
+        const h = cardH * scale;
+        const rot = -12 * (1 - u) + 10 * u;
+        const alpha = t > 0.84 ? Math.max(0, 1 - (t - 0.84) / 0.16) : 1;
+
+        s.trail.unshift({ x, y, w, h });
+        if (s.trail.length > 7) s.trail.pop();
+        for (let i = s.trail.length - 1; i >= 1; i--) {
+          const tr = s.trail[i];
+          const ta = ((1 - i / s.trail.length) * 0.22) * alpha;
+          const rad = Math.max(8, tr.w * 0.44);
+          const g = ctx.createRadialGradient(tr.x, tr.y, 2, tr.x, tr.y, rad);
+          g.addColorStop(0, i % 2 ? cfg.a2 : cfg.a1);
+          g.addColorStop(1, 'transparent');
+          ctx.save();
+          ctx.globalAlpha = ta;
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(tr.x, tr.y, rad, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        roundedImage(s.img, x, y, w, h, Math.max(8, 22 * scale), rot, alpha, cfg.a2, t * 1.4, s.label, s.video);
+
+        if (t >= 1) {
+          spawnArrivalSparks(p2.x, H - 18, cfg.a1, cfg.a2);
+          sprites.delete(fid);
+        }
+      }
+    }
+
+    // Varış kıvılcımları
+    if (sparks.length) {
+      for (const p of sparks) {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += 0.12;
+        p.life -= 0.036;
+        if (p.life > 0) {
+          ctx.save();
+          ctx.globalAlpha = p.life;
+          ctx.fillStyle = p.c;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, Math.max(0.5, p.r * p.life), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+      sparks = sparks.filter((p) => p.life > 0);
+    }
+
+    if (sprites.size > 0 || sparks.length > 0) {
+      requestAnimationFrame(tick);
+    } else {
+      running = false;
+      ctx.clearRect(0, 0, W, H);
+      window.aero.flightIdle();
+    }
+  }
+
+  window.aero.onFlightEvent((ev) => {
+    if (ev.type === 'sound') {
+      playSound(ev.kind);
+      return;
+    }
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const now = performance.now();
+    if (ev.type === 'begin-live') {
+      const sprite = {
+        mode: 'live', img: null, label: ev.label || '', video: Boolean(ev.video), cfg: ev.cfg,
+        p: 0, x: 0.5, r: 0, sp: 0, sx: 0.5, sr: 0,
+        trail: [], updatedAt: now,
+        lastPos: { x: sideX(ev.cfg.phoneSide, W), y: H + 80, rot: 0 },
+      };
+      sprites.set(ev.fid, sprite);
+      ensureLoop();
+      if (ev.dataUrl) {
+        loadImg(ev.dataUrl).then((img) => {
+          const cur = sprites.get(ev.fid);
+          if (cur && img) cur.img = img;
+        });
+      }
+    } else if (ev.type === 'update-preview') {
+      if (ev.dataUrl) {
+        loadImg(ev.dataUrl).then((img) => {
+          const cur = sprites.get(ev.fid);
+          if (cur && img) cur.img = img;
+        });
+      }
+    } else if (ev.type === 'set-live') {
+      const s = sprites.get(ev.fid);
+      if (s && s.mode === 'live') {
+        s.p = ev.p; s.x = ev.x; s.r = ev.r; s.updatedAt = now;
+        ensureLoop();
+      }
+    } else if (ev.type === 'cancel-live') {
+      const s = sprites.get(ev.fid);
+      if (s && s.mode === 'live') {
+        s.mode = 'cancel'; s.t0 = now; s.start = { ...s.lastPos };
+        ensureLoop();
+      }
+    } else if (ev.type === 'release') {
+      const s = sprites.get(ev.fid);
+      if (s) {
+        s.mode = 'fly'; s.cfg = ev.cfg; s.t0 = now;
+        s.start = { ...s.lastPos };
+        s.drift = (s.x - 0.5) * 1.4;
+        s.trail = []; s.nearSent = false;
+        ensureLoop();
+      }
+    } else if (ev.type === 'launch') {
+      const sx = sideX(ev.cfg.phoneSide, W);
+      const sprite = {
+        mode: 'fly', img: null, label: ev.label || '', video: Boolean(ev.video), cfg: ev.cfg, t0: now,
+        start: { x: sx, y: H - 20, rot: (ev.drift || 0) * 18 },
+        drift: ev.drift || 0, trail: [], nearSent: false,
+      };
+      sprites.set(ev.fid, sprite);
+      ensureLoop();
+      if (ev.dataUrl) {
+        loadImg(ev.dataUrl).then((img) => {
+          const cur = sprites.get(ev.fid);
+          if (cur && img) cur.img = img;
+        });
+      }
+    } else if (ev.type === 'send-out') {
+      sprites.set(ev.fid, {
+        mode: 'send-out',
+        img: null,
+        label: ev.label || 'DOSYA',
+        video: Boolean(ev.video),
+        cfg: ev.cfg,
+        t0: now,
+        start: { x: W - 96, y: 86 },
+        target: { x: sideX(ev.cfg.phoneSide, W), y: H + 30 },
+        trail: [],
+      });
+      ensureLoop();
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#090a0f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AirDrop">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<title>AirDrop</title>
+</head>
+<body>
+<div id="aurora" aria-hidden="true"><i></i><i></i></div>
+<canvas id="fx" aria-hidden="true"></canvas>
+
+<div id="app">
+  <header class="top">
+    <div class="brand">
+      <span class="ios-mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="adPhone" x1="0" y1="6" x2="0" y2="58" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#38bdf8"/>
+              <stop offset="100%" stop-color="#007aff"/>
+            </linearGradient>
+          </defs>
+          <path d="M 16.57 51.40 A 24 24 0 1 1 47.43 51.40" stroke="url(#adPhone)" stroke-width="5.6" stroke-linecap="round"/>
+          <path d="M 21.39 45.65 A 16.5 16.5 0 1 1 42.61 45.65" stroke="url(#adPhone)" stroke-width="5.6" stroke-linecap="round"/>
+          <path d="M 26.22 39.90 A 9 9 0 1 1 37.78 39.90" stroke="url(#adPhone)" stroke-width="5.6" stroke-linecap="round"/>
+          <circle cx="32" cy="33" r="3.8" fill="url(#adPhone)"/>
+        </svg>
+      </span>
+      <span>AirDrop</span>
+    </div>
+    <!-- Sadece bağlı (yeşil) / bağlı değil (kırmızı) durum ışığı -->
+    <div class="conn-light off" id="statusLight" aria-label="Bağlantı durumu"></div>
+  </header>
+
+  <!-- İlk bağlantı / PC onay ekranı -->
+  <section id="joinView" class="join hidden">
+    <div class="join-art">
+      <div class="ring r1"></div>
+      <div class="ring r2"></div>
+      <div class="join-emblem">
+        <svg viewBox="0 0 64 64" fill="none">
+          <path d="M 16.57 51.40 A 24 24 0 1 1 47.43 51.40" stroke="#007aff" stroke-width="5.2" stroke-linecap="round"/>
+          <path d="M 21.39 45.65 A 16.5 16.5 0 1 1 42.61 45.65" stroke="#007aff" stroke-width="5.2" stroke-linecap="round"/>
+          <path d="M 26.22 39.90 A 9 9 0 1 1 37.78 39.90" stroke="#007aff" stroke-width="5.2" stroke-linecap="round"/>
+          <circle cx="32" cy="33" r="3.8" fill="#007aff"/>
+        </svg>
+      </div>
+    </div>
+    <h1 id="joinTitle">Bilgisayara Bağlan</h1>
+    <p id="joinDesc">Aynı Wi-Fi üzerindesin. Bağlan dediğinde bilgisayarının üstündeki adada tek tıkla <b>İzin Ver</b> penceresi açılacak.</p>
+    <input id="devName" class="dev-input" maxlength="32" placeholder="Cihaz adı (örn. iPhone)">
+    <button id="joinBtn" class="btn-primary">Bağlantı İzni İste</button>
+    <p class="err" id="joinErr"></p>
+  </section>
+
+  <!-- Ana fırlatma sahnesi -->
+  <section id="mainView" class="main hidden">
+    <div class="sky">
+      <!-- Sadece aktif aktarım / düştü anında görünen sade bilgi -->
+      <div class="fly-pill hidden" id="flyPill"><span id="flyPillText"></span></div>
+      <div class="hint" id="hint">
+        <b>↑</b> <span>Yukarı it ya da fırlat</span>
+      </div>
+    </div>
+
+    <div class="stage" id="stage">
+      <button class="pick" id="pick" type="button">
+        <span class="plus">+</span>
+        <span class="t1">Fotoğraf ya da dosya seç</span>
+        <span class="t2">Sonra kartı yukarı doğru fırlat</span>
+      </button>
+      <div class="stack" id="stack"></div>
+      <div class="incoming hidden" id="incoming">
+        <div class="card in">
+          <img alt="">
+          <div class="doc"><div class="ext"></div><div class="nm"></div></div>
+        </div>
+      </div>
+      <div class="deckbar hidden" id="deckbar">
+        <span id="count"></span>
+        <button class="all" id="flingAll" type="button">Hepsini Fırlat ↑</button>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="inbox hidden" id="inboxWrap">
+        <div class="ih">Bilgisayardan Gelenler</div>
+        <div id="inbox"></div>
+      </div>
+
+      <div class="clip hidden" id="clip">
+        <div class="ct">
+          <small>Bilgisayarın Panosu</small>
+          <span id="clipText"></span>
+        </div>
+        <button id="clipCopy" type="button">Kopyala</button>
+      </div>
+
+      <!-- Her zaman en altta, klavyenin hemen üstünde ergonomik metin/link çubuğu -->
+      <form class="send" id="textForm">
+        <input id="textIn" placeholder="Metin ya da link gönder…" autocomplete="off" enterkeyhint="send">
+        <button type="submit" aria-label="Gönder">↑</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Tam ekran Galeri Önizleme (Fotoğraf / Video) -->
+  <div id="galleryModal" class="gal-modal hidden" role="dialog" aria-modal="true">
+    <div class="gal-top">
+      <button id="galClose" class="gal-btn" type="button">✕ Kapat</button>
+      <div class="gal-meta">
+        <b id="galTitle"></b>
+        <span id="galSub"></span>
+      </div>
+      <button id="galSave" class="gal-btn gal-save" type="button">Galeriye Kaydet</button>
+    </div>
+    <div class="gal-body" id="galBody"></div>
+    <div class="gal-hint" id="galHint">Fotoğrafa basılı tutup <b>“Fotoğraflara Kaydet”</b> diyebilirsin</div>
+  </div>
+
+  <input type="file" id="file" multiple hidden>
+  <label id="hapticLabel" class="hidden"><input type="checkbox" switch id="haptic"></label>
+  <div class="toast" id="toast"></div>
+  <div class="flash" id="flash"></div>
+</div>
+
+<script src="/chacha20poly1305.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
