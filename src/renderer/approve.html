@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;">
+<title></title>
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+    color: #f8fafc;
+  }
+  .card {
+    position: fixed;
+    inset: 14px;
+    padding: 18px 20px;
+    border-radius: 20px;
+    background: rgba(11, 15, 28, 0.97);
+    border: 1.5px solid rgba(56, 189, 248, 0.42);
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .who { min-width: 0; }
+  h1 {
+    margin: 0;
+    font-size: 17px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  p { margin: 4px 0 0; font-size: 13px; color: #a9b6c9; }
+  .code { font-size: 28px; font-weight: 700; letter-spacing: 0.1em; color: #38bdf8; font-variant-numeric: tabular-nums; }
+  .hint { margin-top: 10px; }
+  .btns { display: flex; gap: 10px; margin-top: auto; }
+  button {
+    flex: 1;
+    padding: 10px;
+    border: 0;
+    border-radius: 12px;
+    font: 600 14px "Segoe UI Variable", "Segoe UI", sans-serif;
+    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.12);
+    cursor: pointer;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.2); }
+  #yes { background: #0a6fd8; }
+  #yes:hover { background: #0b7ff5; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="row">
+    <div class="who">
+      <h1 id="name"></h1>
+      <p id="ip"></p>
+    </div>
+    <div class="code" id="code"></div>
+  </div>
+  <p class="hint">Bağlanmak istiyor. Telefondaki kod aynıysa izin ver.</p>
+  <div class="btns">
+    <button id="no" type="button">Reddet</button>
+    <button id="yes" type="button">İzin Ver</button>
+  </div>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let current = null;
+  let shownAt = 0;
+  window.aero.onApproval((req) => {
+    if (!req || !current || req.id !== current.id) shownAt = performance.now();
+    current = req;
+    if (!req) return;
+    $('name').textContent = req.name;
+    $('ip').textContent = req.ip;
+    $('code').textContent = req.code;
+  });
+  const answer = (ok) => {
+    // Pencere tam tıklarken belirdiyse yanlışlıkla izin verilmesin
+    if (!current || performance.now() - shownAt < 500) return;
+    window.aero.resolveApproval(current.id, ok);
+    current = null;
+  };
+  $('yes').addEventListener('click', () => answer(true));
+  $('no').addEventListener('click', () => answer(false));
+})();
+</script>
+</body>
+</html>

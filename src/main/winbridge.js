@@ -16,17 +16,24 @@ class WinBridge extends EventEmitter {
     this.lbuttonDown = false;
     this.fullscreen = false;
     this.foregroundApp = '';
+    this.stopped = false;
+    this.restartTimer = null;
+    this.restartDelay = 1000;
   }
 
   start() {
     if (!IS_WIN || this.proc) return;
-    this.proc = spawn(
+    this.stopped = false;
+    this.buf = '';
+    const proc = spawn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', HELPER_SCRIPT],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }
     );
-    this.proc.stdout.setEncoding('utf8');
-    this.proc.stdout.on('data', (chunk) => {
+    this.proc = proc;
+    proc.stdin.on('error', () => {});
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
       this.buf += chunk;
       let idx;
       while ((idx = this.buf.indexOf('\n')) !== -1) {
@@ -37,6 +44,7 @@ class WinBridge extends EventEmitter {
           const msg = JSON.parse(line);
           if (msg.type === 'ready') {
             this.ready = true;
+            this.restartDelay = 1000;
             this.emit('ready');
           } else if (msg.type === 'drag') {
             this.lbuttonDown = Boolean(msg.down);
@@ -52,14 +60,25 @@ class WinBridge extends EventEmitter {
         }
       }
     });
-    this.proc.on('exit', () => {
+    const onGone = () => {
+      if (this.proc !== proc) return;
       this.proc = null;
       this.ready = false;
       this.lbuttonDown = false;
-    });
+      this.fullscreen = false;
+      this.foregroundApp = '';
+      if (this.stopped) return;
+      // Yardımcı süreç beklenmedik kapanırsa artan aralıklarla yeniden başlat
+      this.restartTimer = setTimeout(() => this.start(), this.restartDelay);
+      this.restartDelay = Math.min(30_000, this.restartDelay * 2);
+    };
+    proc.on('exit', onGone);
+    proc.on('error', onGone);
   }
 
   stop() {
+    this.stopped = true;
+    clearTimeout(this.restartTimer);
     if (!this.proc) return;
     try {
       this.proc.stdin.write('quit\n');

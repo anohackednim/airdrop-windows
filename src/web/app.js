@@ -1,7 +1,7 @@
 'use strict';
 /**
- * AeroDrop Telefon Arayüzü — %100 Yerel Wi-Fi, ChaCha20-Poly1305 Uçtan Uca Şifreli.
- * QR kod zorunluluğu yok: PC adresini aç -> PC'de "İzin Ver" de -> Fırlatmaya başla!
+ * AeroDrop Telefon Arayüzü — %100 yerel Wi-Fi.
+ * PC adresini aç -> ilk seferde PC'de "İzin Ver" de -> Fırlatmaya başla!
  */
 
 const $ = (id) => document.getElementById(id);
@@ -158,6 +158,7 @@ const link = {
   retry: 0,
   handlers: {},
   waitingApproval: false,
+  denied: false, // reddedildi/süresi doldu: kullanıcı düğmeye basmadan yeniden isteme
   pendingJoinName: '',
   lastRx: 0,
   probeTimer: null,
@@ -181,8 +182,7 @@ const link = {
       this.lastRx = Date.now();
       if (cred && keyBytes) {
         this.send({ a: 'auth' });
-      } else {
-        // Hiç onay ekranı göstermeden doğrudan otomatik bağlan
+      } else if (!this.denied || this.pendingJoinName) {
         const nm = this.pendingJoinName || store.get('aerodrop.devname') || guessDeviceName();
         this.pendingJoinName = '';
         this.requestJoin(nm);
@@ -353,7 +353,11 @@ $('joinBtn').addEventListener('click', () => {
 
 link.on('pairwait', (m) => {
   link.waitingApproval = true;
+  link.denied = false;
   showView('join');
+  $('joinErr').textContent = '';
+  $('joinCode').textContent = m.code || '';
+  $('joinCode').classList.toggle('hidden', !m.code);
   $('joinTitle').textContent = 'Onay Bekleniyor';
   const desc = $('joinDesc');
   desc.textContent = '';
@@ -361,7 +365,7 @@ link.on('pairwait', (m) => {
   bPc.textContent = m.pc || 'Bilgisayar';
   const bAllow = document.createElement('b');
   bAllow.textContent = 'İzin Ver';
-  desc.append(bPc, ' ekranındaki ', bAllow, ' butonuna tıkla.');
+  desc.append(bPc, ' ekranında aynı kodu görünce ', bAllow, ' de. Bu yalnızca bir kez gerekir.');
   $('joinBtn').disabled = true;
   $('joinBtn').textContent = 'Bilgisayardan onay bekleniyor…';
 });
@@ -369,6 +373,8 @@ link.on('pairwait', (m) => {
 link.on('paired', (m) => {
   saveCred(m.id, m.key);
   link.waitingApproval = false;
+  link.denied = false;
+  $('joinCode').classList.add('hidden');
   $('joinBtn').disabled = false;
   $('joinBtn').textContent = 'Bağlantı İzni İste';
   setStatus(false, 'Şifreli oturum açılıyor…');
@@ -381,21 +387,31 @@ link.on('paired', (m) => {
 
 link.on('pairerr', (m) => {
   link.waitingApproval = false;
+  link.denied = true;
+  showView('join');
+  $('joinCode').classList.add('hidden');
+  $('joinDesc').textContent = 'Bağlanmak için bilgisayardan izin gerekiyor.';
   $('joinTitle').textContent = 'Bilgisayara Bağlan';
   $('joinBtn').disabled = false;
   $('joinBtn').textContent = 'Tekrar İzin İste';
   const msgs = {
     rejected: 'Bilgisayardan istek reddedildi.',
+    revoked: 'Bu telefonun izni bilgisayardan kaldırıldı.',
     timeout: 'Onay süresi doldu. Tekrar deneyebilirsin.',
-    busy: 'Çok fazla deneme oldu, 1 dakika bekle.',
+    busy: 'Bilgisayarda bekleyen çok istek var, 1 dakika sonra dene.',
   };
   $('joinErr').textContent = msgs[m.why] || 'Bağlantı kurulamadı.';
   haptic('error');
 });
 
-link.on('no', () => {
+link.on('no', (m) => {
   clearCred();
+  link.ready = false;
   setStatus(false);
+  if (m.revoked) {
+    link.emit('pairerr', { why: 'revoked' });
+    return;
+  }
   // Eski anahtar geçersizse beklemeden otomatik yeniden bağlan
   const nm = store.get('aerodrop.devname') || guessDeviceName();
   link.requestJoin(nm);
@@ -995,6 +1011,7 @@ async function uploadFile(item, dur) {
     };
     u.done = (ok, m) => {
       u.finished = { ok, m };
+      if (!ok && u.xhr) { try { u.xhr.abort(); } catch {} }
       if (u.wake) u.wake();
       if (!started) resolve('err');
     };
@@ -1027,7 +1044,7 @@ async function uploadFile(item, dur) {
       };
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) settle(true);
-        else settle(false, { why: xhr.status === 413 ? 'size' : 'http' });
+        else settle(false, { why: xhr.status === 413 ? 'size' : xhr.status === 507 ? 'write' : 'http' });
       };
       xhr.onerror = () => settle(false, { why: 'net' });
       xhr.onabort = () => settle(false, { why: 'abort' });
@@ -1061,7 +1078,8 @@ async function uploadFile(item, dur) {
     showFlyPill('✓ Gönderildi', true, 1600);
   } else {
     showFlyPill('');
-    failUpload(item, 'Gönderilemedi, tekrar dene', true);
+    const why = u.finished.m && u.finished.m.why;
+    failUpload(item, why === 'write' ? 'Bilgisayara yazılamadı, disk dolu olabilir' : 'Gönderilemedi, tekrar dene', true);
   }
 }
 

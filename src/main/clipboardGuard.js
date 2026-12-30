@@ -105,4 +105,29 @@ function inspectClipboard(text, ctx = {}) {
   return { safe: true, reason: null };
 }
 
-module.exports = { inspectClipboard, luhnCheck };
+/**
+ * Telefona gösterilebilecek son pano metnini tutar. Kalkanın engellediği metin hiç saklanmaz,
+ * böylece sonradan bağlanan telefona da gidemez.
+ */
+class ClipTracker {
+  constructor() {
+    this.last = '';   // yalnızca değişiklik algılamak için
+    this.shared = ''; // telefona gidebilecek metin
+  }
+
+  /** @returns {string} yeni ve güvenli metin; yoksa '' */
+  observe(text, ctx) {
+    if (text === this.last) return '';
+    this.last = text;
+    this.shared = text.trim() && inspectClipboard(text, ctx).safe ? text : '';
+    return this.shared;
+  }
+
+  /** Uygulamanın panoya kendi yazdığı metin: telefona geri gönderilmez. */
+  setOwn(text) {
+    this.last = text;
+    this.shared = '';
+  }
+}
+
+module.exports = { inspectClipboard, luhnCheck, ClipTracker };

@@ -12,6 +12,7 @@ const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { WebSocketServer } = require('ws');
@@ -26,6 +27,8 @@ const CHUNK_SIZE = 256 * 1024;           // 256 KB
 const DL_WINDOW = 3 * 1024 * 1024;       // 3 MB akış penceresi
 const OUTBOX_TTL_MS = 24 * 3600 * 1000;  // 24 saat
 const APPROVAL_TTL_MS = 90 * 1000;       // 90 saniye onay bekleme süresi
+const MAX_PENDING_APPROVALS = 3;         // aynı anda en fazla bekleyen onay
+const IDLE_TIMEOUT_MS = 120 * 1000;      // hiç veri akmayan aktarımı kapatma süresi
 
 const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
@@ -171,6 +174,29 @@ function localIPs() {
   return unique.length ? unique : ['127.0.0.1'];
 }
 
+/**
+ * Tarayıcıdan gelen WebSocket isteği yalnızca kendi sayfamızdan geliyorsa kabul edilir.
+ * Host denetimi, saldırgan alan adını yerel IP'ye çeviren DNS rebinding'i de engeller.
+ */
+function isAllowedWsOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // tarayıcı dışı istemci
+  let from;
+  let host;
+  try {
+    from = new URL(origin);
+    host = new URL('http://' + req.headers.host);
+  } catch {
+    return false;
+  }
+  if (from.host !== host.host) return false;
+  const name = host.hostname.toLowerCase();
+  return net.isIP(name.replace(/^\[|\]$/g, '')) !== 0
+    || name.endsWith('.local')
+    || !name.includes('.')
+    || name.split('.')[0] === os.hostname().toLowerCase();
+}
+
 function cleanIp(raw) {
   return raw ? String(raw).replace(/^::ffff:/, '') : '';
 }
@@ -203,9 +229,7 @@ class AeroServer extends EventEmitter {
       try {
         await this._listen(p);
         this.port = this.httpServer.address().port;
-        if (this.port !== this.store.get('port') && p !== 0) {
-          this.store.set('port', this.port);
-        }
+        // Yedek port kaydedilmez: bir sonraki açılışta telefondaki kayıtlı adres yine çalışsın
         this._startHeartbeat();
         this.store.addAudit({ kind: 'server', level: 'ok', msg: `Yerel sunucu hazır (port ${this.port})` });
         return this.port;
@@ -235,6 +259,8 @@ class AeroServer extends EventEmitter {
   _listen(port) {
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => this._handleHttp(req, res));
+      // Node'un 5 dakikalık istek sınırı büyük yüklemeleri kesiyordu; takılan aktarımı IDLE_TIMEOUT_MS kapatır
+      server.requestTimeout = 0;
       const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME });
 
       server.on('upgrade', (req, socket, head) => {
@@ -246,6 +272,11 @@ class AeroServer extends EventEmitter {
         const u = new URL(req.url, 'http://localhost');
         if (u.pathname !== '/ws') {
           socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (!isAllowedWsOrigin(req)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
           return;
         }
@@ -303,6 +334,7 @@ class AeroServer extends EventEmitter {
       id: r.id,
       name: r.name,
       ip: r.ip,
+      code: r.code,
       createdAt: r.createdAt,
     }));
   }
@@ -327,12 +359,6 @@ class AeroServer extends EventEmitter {
 
   _finalizePairing(sess, name, ip, sendRaw) {
     const cleanName = String(name || 'Telefon').slice(0, 40);
-    // Aynı telefon tarayıcı/ana ekran geçişinde sıfırdan bağlanırsa eski kopyayı temizle
-    for (const existing of this.store.listDevices()) {
-      if (existing.name === cleanName && existing.ip === ip) {
-        this.store.removeDevice(existing.id);
-      }
-    }
     const devId = crypto.randomBytes(5).toString('hex'); // 10 karakter
     const keyBuf = crypto.randomBytes(32);
     const keyB64 = AeroCrypto.b64uEncode(keyBuf);
@@ -385,7 +411,7 @@ class AeroServer extends EventEmitter {
     this.store.removeDevice(devId);
     for (const sess of this.sessions) {
       if (sess.devId === devId) {
-        sess.send({ a: 'no' });
+        sess.send({ a: 'no', revoked: true });
         sess.close();
       }
     }
@@ -398,7 +424,7 @@ class AeroServer extends EventEmitter {
   clearAllDevices() {
     this.store.clearDevices();
     for (const sess of this.sessions) {
-      sess.send({ a: 'no' });
+      sess.send({ a: 'no', revoked: true });
       sess.close();
     }
     this.store.addAudit({ kind: 'revoke', level: 'danger', msg: 'Tüm cihazlar ve anahtarlar sıfırlandı' });
@@ -487,6 +513,14 @@ class AeroServer extends EventEmitter {
           res.end();
         }
       };
+      // Yükleme başka yerden düşerse (disk hatası, oturum kapanması) istek askıda kalmasın
+      up.onDrop = (why) => {
+        if (done) return;
+        done = true;
+        res.writeHead(why === 'write' ? 507 : 410, { ...headers, 'Content-Type': 'application/json; charset=utf-8', Connection: 'close' });
+        res.end(JSON.stringify({ ok: false, why: why || 'closed' }), () => req.destroy());
+      };
+      req.setTimeout(IDLE_TIMEOUT_MS, () => req.destroy());
 
       req.on('data', (chunk) => {
         if (done) return;
@@ -585,10 +619,13 @@ class AeroServer extends EventEmitter {
       if (req.method === 'HEAD') { res.end(); return; }
 
       const stream = fs.createReadStream(item.path, { highWaterMark: 1024 * 1024 });
+      const tid = crypto.randomBytes(6).toString('hex');
       const started = Date.now();
       let sent = 0;
       let lastEmit = 0;
+      let closed = false;
       stream.on('data', (chunk) => {
+        if (closed) return; // kopmadan sonra gelen son parça paneli yeniden meşgul yapmasın
         sent += chunk.length;
         const now = Date.now();
         if (now - lastEmit >= 120 || sent >= stat.size) {
@@ -597,6 +634,7 @@ class AeroServer extends EventEmitter {
           const bps = sent / elapsed;
           const etaSec = bps > 0 ? Math.max(0, (stat.size - sent) / bps) : 0;
           this.emit('dl-progress', {
+            tid,
             id: item.id,
             name: item.name,
             sent,
@@ -606,17 +644,14 @@ class AeroServer extends EventEmitter {
           });
         }
       });
-      stream.on('end', () => {
-        this.emit('dl-done', { id: item.id, name: item.name });
-      });
-      stream.on('error', () => {
-        if (!res.headersSent) res.writeHead(500);
-        res.end();
-        this.emit('dl-done', { id: item.id, name: item.name });
-      });
-      req.on('close', () => {
+      // 'close' her durumda (bitti, koptu, iptal) tam bir kez gelir
+      res.on('close', () => {
+        closed = true;
         stream.destroy();
+        this.emit('dl-done', { tid, id: item.id, name: item.name, ok: res.writableFinished });
       });
+      stream.on('error', () => res.destroy());
+      res.setTimeout(IDLE_TIMEOUT_MS, () => res.destroy());
       stream.pipe(res);
       return;
     }
@@ -722,13 +757,18 @@ class AeroServer extends EventEmitter {
 
     this.sessions.add(sess);
 
-    function dropUpload(fid) {
+    function dropUpload(fid, why) {
       server._httpUploads.delete(fid);
       const u = sess.uploads.get(fid);
       if (!u) return;
       sess.uploads.delete(fid);
-      try { u.stream.destroy(); } catch { /* noop */ }
-      fs.unlink(u.partPath, () => {});
+      const unlinkPart = () => fs.unlink(u.partPath, () => {});
+      if (u.stream.closed) unlinkPart();
+      else {
+        u.stream.once('close', unlinkPart);
+        u.stream.destroy();
+      }
+      if (u.onDrop) u.onDrop(why);
     }
 
     function sendRaw(obj) {
@@ -739,7 +779,8 @@ class AeroServer extends EventEmitter {
     function handleJoinRequest(msg) {
       const now = Date.now();
       server._reqRate = server._reqRate.filter((t) => now - t < 60_000);
-      if (server._reqRate.length >= 10) {
+      const othersPending = Array.from(server._pendingApprovals.values()).filter((p) => p.sess !== sess).length;
+      if (server._reqRate.length >= 10 || othersPending >= MAX_PENDING_APPROVALS) {
         sendRaw({ a: 'pairerr', why: 'busy' });
         return;
       }
@@ -760,6 +801,8 @@ class AeroServer extends EventEmitter {
       }
 
       const reqId = crypto.randomBytes(6).toString('hex');
+      // Aynı kod hem telefonda hem PC'de görünür: doğru telefona izin verildiği anlaşılır
+      const code = String(crypto.randomInt(0, 10000)).padStart(4, '0');
       const timer = setTimeout(() => {
         if (server._pendingApprovals.has(reqId)) {
           server._pendingApprovals.delete(reqId);
@@ -773,14 +816,15 @@ class AeroServer extends EventEmitter {
         id: reqId,
         name,
         ip,
+        code,
         createdAt: now,
         sess,
         sendRaw,
         timer,
       });
-      sendRaw({ a: 'pairwait', pc: os.hostname() });
+      sendRaw({ a: 'pairwait', pc: os.hostname(), code });
       server.store.addAudit({ kind: 'pair', level: 'info', msg: `Bağlantı izni bekleniyor: ${name}`, ip, device: name });
-      server.emit('pair-request', { id: reqId, name, ip });
+      server.emit('pair-request', { id: reqId, name, ip, code });
       server.emit('approvals-changed');
     }
 
@@ -911,14 +955,18 @@ class AeroServer extends EventEmitter {
         sess.send({ a: 'uperr', id: fid, why: 'size' });
         return;
       }
+      dropUpload(fid);
       try {
         const saveDir = server.store.get('saveDir');
         fs.mkdirSync(saveDir, { recursive: true });
         const target = uniquePath(saveDir, m.name || 'dosya');
         const partPath = target + '.part';
-        const stream = fs.createWriteStream(partPath, { highWaterMark: 1024 * 1024 });
+        // 'wx' ile hemen oluşturulur: aynı anda gelen aynı isimli ikinci dosya başka ad alır
+        const fd = fs.openSync(partPath, 'wx');
+        const stream = fs.createWriteStream(null, { fd, highWaterMark: 1024 * 1024 });
         stream.on('error', () => {
-          dropUpload(fid);
+          if (!sess.uploads.has(fid)) return; // bitiş aşamasındaysa hatayı finishUpload bildirir
+          dropUpload(fid, 'write');
           sess.send({ a: 'uperr', id: fid, why: 'write' });
         });
         const name = path.basename(target);
@@ -947,12 +995,23 @@ class AeroServer extends EventEmitter {
         return;
       }
       sess.uploads.delete(fid);
-      u.stream.end(() => {
+      u.stream.end((endErr) => {
+        if (endErr) {
+          fs.unlink(u.partPath, () => {});
+          sess.send({ a: 'uperr', id: fid, why: 'write' });
+          if (cb) cb(false, 'write');
+          return;
+        }
         if (u.got !== u.size) {
           fs.unlink(u.partPath, () => {});
           sess.send({ a: 'uperr', id: fid, why: 'short' });
           if (cb) cb(false, 'short');
           return;
+        }
+        // Aktarım sürerken aynı adla başka bir dosya oluştuysa üzerine yazma
+        if (fs.existsSync(u.path)) {
+          u.path = uniquePath(path.dirname(u.path), u.name);
+          u.name = path.basename(u.path);
         }
         fs.rename(u.partPath, u.path, (err) => {
           if (err) {
@@ -975,6 +1034,7 @@ class AeroServer extends EventEmitter {
         sess.send({ a: 'dlerr', id: fid });
         return;
       }
+      const tid = crypto.randomBytes(6).toString('hex');
       const dl = { acked: 0, aborted: false, wake: null };
       sess.downloads.set(fid, dl);
       try {
@@ -1003,6 +1063,7 @@ class AeroServer extends EventEmitter {
               const bps = sent / elapsed;
               const etaSec = bps > 0 ? Math.max(0, (stat.size - sent) / bps) : 0;
               server.emit('dl-progress', {
+                tid,
                 id: item.id,
                 name: item.name,
                 sent,
@@ -1014,7 +1075,7 @@ class AeroServer extends EventEmitter {
           }
         } finally {
           await fh.close();
-          if (stat.size >= 1024 * 1024) server.emit('dl-done', { id: item.id, name: item.name });
+          if (stat.size >= 1024 * 1024) server.emit('dl-done', { tid, id: item.id, name: item.name, ok: sent >= stat.size });
         }
         if (!sess.closed && !dl.aborted) sess.send({ a: 'dlend', id: fid });
       } catch {

@@ -17,6 +17,10 @@ contextBridge.exposeInMainWorld('aero', {
   cornerDragActive: (active) => ipcRenderer.send('corner:drag-active', Boolean(active)),
   getPathForFile: (file) => (webUtils && webUtils.getPathForFile ? webUtils.getPathForFile(file) : file.path || ''),
 
+  // Telefon bağlantı onayı
+  resolveApproval: (id, ok) => ipcRenderer.send('approval:resolve', id, Boolean(ok)),
+  onApproval: (cb) => on('approval:show', cb),
+
   // Subscriptions
   onFlightEvent: (cb) => on('flight:event', cb),
   onCornerEvent: (cb) => on('corner:event', cb),

@@ -8,13 +8,14 @@ const {
   ipcMain,
   Menu,
   nativeImage,
+  powerSaveBlocker,
   safeStorage,
   screen,
   shell,
   Tray,
 } = require('electron');
 
-const { inspectClipboard } = require('./clipboardGuard');
+const { ClipTracker } = require('./clipboardGuard');
 const { renderIconPng, pngToIco } = require('./iconGen');
 const { MdnsResponder } = require('./mdns');
 const { AeroServer, localIPs } = require('./server');
@@ -28,6 +29,8 @@ const APP_ROOT = path.resolve(__dirname, '..', '..');
 
 const CORNER_W = 190;
 const CORNER_H = 172;
+const APPROVE_W = 388;
+const APPROVE_H = 218;
 
 // Tek örnek kilidi
 const gotLock = app.requestSingleInstanceLock();
@@ -52,16 +55,21 @@ let winBridge;
 let tray;
 let flightWin = null;
 let cornerWin = null;
+let approveWin = null;
+let serverFailed = false;
 
 let ips = localIPs();
-let lastClipText = '';
-let ownClipText = '';
+const clip = new ClipTracker();
 let flights = new Map();
 let trayIconPath = '';
 
 let cornerVisible = false;
 let cornerDragActive = false;
-let cornerBusy = false;
+let dropBusy = false;               // klasör ZIP'leniyor / dosyalar hazırlanıyor
+const activeDownloads = new Set();  // telefona süren indirmeler (tid)
+let cornerMouseTimer = null;
+let awakeId = null;
+let awakeTimer = null;
 let cornerHideTimer = null;
 let cornerJustDroppedUntil = 0;
 let dragStartedOutsideCorner = false;
@@ -110,6 +118,27 @@ function extractSafeUrl(raw) {
   return '';
 }
 
+const cornerBusy = () => dropBusy || activeDownloads.size > 0;
+
+/** Aktarım sürerken bilgisayar uykuya geçmesin; son hareketten 30 sn sonra bırakılır. */
+function keepAwake() {
+  if (awakeId === null) awakeId = powerSaveBlocker.start('prevent-app-suspension');
+  clearTimeout(awakeTimer);
+  awakeTimer = setTimeout(() => {
+    powerSaveBlocker.stop(awakeId);
+    awakeId = null;
+  }, 30_000);
+}
+
+/** Arayüz süreci çökerse pencereyi yeniden yükle. */
+function reloadOnCrash(win) {
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[AirDrop] Pencere süreci kapandı:', details.reason);
+    if (details.reason === 'clean-exit' || app.isQuitting) return;
+    setTimeout(() => { if (!win.isDestroyed()) win.reload(); }, 1000);
+  });
+}
+
 function currentIp() {
   if (!ips.length) ips = localIPs();
   return ips[0] || '127.0.0.1';
@@ -129,10 +158,15 @@ function buildIcons() {
   const pwa192 = renderIconPng(192, { fullBleed: true });
   const pwa512 = renderIconPng(512, { fullBleed: true });
   const assetsDir = path.join(APP_ROOT, 'assets');
-  fs.mkdirSync(assetsDir, { recursive: true });
-  fs.writeFileSync(path.join(assetsDir, 'airdrop.ico'), pngToIco(png256, 256));
   trayIconPath = path.join(assetsDir, 'tray.ico');
-  fs.writeFileSync(trayIconPath, pngToIco(png32, 32));
+  try {
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(path.join(assetsDir, 'airdrop.ico'), pngToIco(png256, 256));
+    fs.writeFileSync(trayIconPath, pngToIco(png32, 32));
+  } catch (err) {
+    // Klasör salt okunursa depodaki hazır simgeler kullanılır
+    console.error('[AirDrop] Simge yazılamadı:', err.message);
+  }
   return {
     '/icon-180.png': pwa180,
     '/icon-192.png': pwa192,
@@ -207,6 +241,62 @@ function createFlightWindow() {
   flightWin.setIgnoreMouseEvents(true);
   flightWin.setAlwaysOnTop(true, 'screen-saver');
   flightWin.loadFile(path.join(RENDERER_DIR, 'flight.html'));
+  reloadOnCrash(flightWin);
+}
+
+// ------------------------------------------------------------------ Yeni Telefon Onayı
+function positionApproveWindow() {
+  const wa = screen.getPrimaryDisplay().workArea;
+  approveWin.setBounds({
+    x: wa.x + wa.width - APPROVE_W,
+    y: wa.y + wa.height - APPROVE_H,
+    width: APPROVE_W,
+    height: APPROVE_H,
+  });
+}
+
+function createApproveWindow() {
+  approveWin = new BrowserWindow({
+    width: APPROVE_W,
+    height: APPROVE_H,
+    title: '',
+    frame: false,
+    thickFrame: false,
+    transparent: true,
+    roundedCorners: false,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false, // yazı yazarken Enter/Boşluk ile yanlışlıkla izin verilmesin
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  approveWin.webContents.on('did-finish-load', syncApproveWindow);
+  approveWin.loadFile(path.join(RENDERER_DIR, 'approve.html'));
+  reloadOnCrash(approveWin);
+}
+
+/** Sıradaki isteği gösterir; bekleyen yoksa pencereyi gizler. */
+function syncApproveWindow() {
+  if (!approveWin || approveWin.isDestroyed()) return;
+  const req = server.pendingApprovals()[0] || null;
+  approveWin.webContents.send('approval:show', req);
+  if (!req) {
+    approveWin.hide();
+    return;
+  }
+  if (approveWin.isVisible()) return;
+  positionApproveWindow();
+  approveWin.showInactive();
+  approveWin.setAlwaysOnTop(true, 'screen-saver');
+  sendSound('url');
 }
 
 // ------------------------------------------------------------------ Sağ Üst Köşe Fırlatma Portalı (PC -> Telefon)
@@ -249,6 +339,14 @@ function createCornerWindow() {
   });
   cornerWin.setAlwaysOnTop(true, 'screen-saver');
   cornerWin.loadFile(path.join(RENDERER_DIR, 'corner.html'));
+  reloadOnCrash(cornerWin);
+}
+
+/** İlerleme gösterilirken panel tıklamayı engellemesin (alttaki pencerenin X düğmesi); sürüklemede açılır. */
+function updateCornerMouse() {
+  if (!cornerWin || cornerWin.isDestroyed()) return;
+  const dragging = Boolean(winBridge && winBridge.lbuttonDown && dragStartedOutsideCorner);
+  cornerWin.setIgnoreMouseEvents(cornerBusy() && !dragging);
 }
 
 function showCornerPortal() {
@@ -292,10 +390,14 @@ function isPointInTopRight(pt) {
 function startCornerWatcher() {
   setInterval(() => {
     if (!server || server.paused || !cornerWin || cornerWin.isDestroyed()) return;
-    if (cornerBusy || Date.now() < cornerJustDroppedUntil) return;
+    if (winBridge && winBridge.fullscreen) {
+      if (cornerVisible) hideCornerPortal(0);
+      return;
+    }
+    if (cornerBusy() || Date.now() < cornerJustDroppedUntil) return;
 
     const hasPhone = server.onlineDevices().length > 0;
-    if (!hasPhone || (winBridge && winBridge.fullscreen)) {
+    if (!hasPhone) {
       if (cornerVisible) hideCornerPortal(0);
       return;
     }
@@ -406,20 +508,12 @@ function finishLanding(filePath) {
 
 // ------------------------------------------------------------------ PC -> Telefon Pano İzleyici (Metin & URL)
 function startClipboardWatcher() {
-  lastClipText = clipboard.readText() || '';
+  const read = () => (clipboard.readText() || '').slice(0, 20000);
+  clip.observe(read());
   setInterval(() => {
     if (!server || server.paused) return;
-    const text = (clipboard.readText() || '').slice(0, 20000);
-    if (!text.trim() || text === lastClipText || text === ownClipText) return;
-    const check = inspectClipboard(text, { sourceApp: winBridge ? winBridge.foregroundApp : '' });
-    if (!check.safe) {
-      lastClipText = text;
-      return;
-    }
-    lastClipText = text;
-    if (server.onlineDevices().length > 0) {
-      server.broadcast({ a: 'clip', text });
-    }
+    const text = clip.observe(read(), { sourceApp: winBridge ? winBridge.foregroundApp : '' });
+    if (text) server.broadcast({ a: 'clip', text });
   }, 450);
 }
 
@@ -428,12 +522,15 @@ function rebuildTrayMenu() {
   if (!tray) return;
   const paused = server ? server.paused : false;
   const online = server ? server.onlineDevices() : [];
-  const statusLabel = paused
+  const statusLabel = serverFailed
+    ? 'Sunucu başlatılamadı'
+    : paused
     ? 'Duraklatıldı'
     : online.length
       ? `${online[0].name} bağlı`
       : 'Bağlantı bekleniyor';
   const addr = permanentAddress();
+  const devices = store.listDevices().sort((a, b) => b.seen - a.seen);
 
   tray.setToolTip(`AirDrop — ${statusLabel} (${addr})`);
   const menu = Menu.buildFromTemplate([
@@ -442,11 +539,18 @@ function rebuildTrayMenu() {
     {
       label: `Adresi Kopyala (${addr.replace(/^https?:\/\//, '')})`,
       click: () => {
-        ownClipText = addr;
-        lastClipText = addr;
+        clip.setOwn(addr);
         clipboard.writeText(addr);
         sendSound('clip');
       },
+    },
+    {
+      label: 'İzinli Telefonlar',
+      enabled: devices.length > 0,
+      submenu: devices.map((d) => ({
+        label: `${d.name} (${d.ip || 'IP yok'}) — İzni Kaldır`,
+        click: () => server.removeDevice(d.id),
+      })),
     },
     {
       label: 'Masaüstünü Aç',
@@ -489,8 +593,8 @@ function cleanupOutboxZips() {
     const outDir = path.join(store.dir, 'outbox');
     if (!fs.existsSync(outDir)) return;
     for (const entry of fs.readdirSync(outDir)) {
-      if (entry.toLowerCase().endsWith('.zip')) {
-        try { fs.unlinkSync(path.join(outDir, entry)); } catch { /* noop */ }
+      if (entry.toLowerCase().endsWith('.zip') || entry.startsWith('zip-')) {
+        try { fs.rmSync(path.join(outDir, entry), { recursive: true, force: true }); } catch { /* noop */ }
       }
     }
   } catch { /* noop */ }
@@ -498,11 +602,12 @@ function cleanupOutboxZips() {
 
 function zipDirectory(dirPath, onProgress) {
   return new Promise((resolve, reject) => {
-    const outDir = path.join(store.dir, 'outbox');
-    fs.mkdirSync(outDir, { recursive: true });
+    // Her ZIP kendi klasöründe: aynı isimli iki klasör birbirinin ZIP'ini ezmesin
+    const outRoot = path.join(store.dir, 'outbox');
+    fs.mkdirSync(outRoot, { recursive: true });
+    const outDir = fs.mkdtempSync(path.join(outRoot, 'zip-'));
     const base = path.basename(dirPath).replace(/[<>:"/\\|?*]+/g, '_') || 'Klasor';
     const zipPath = path.join(outDir, `${base}.zip`);
-    try { if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath); } catch { /* noop */ }
 
     const ps = `
       $ErrorActionPreference = 'SilentlyContinue'
@@ -516,6 +621,7 @@ function zipDirectory(dirPath, onProgress) {
       foreach ($f in $files) { $total += $f.Length }
       if ($total -le 0) { $total = 1 }
       $done = [long]0
+      $skipped = 0
       $lastT = [DateTime]::MinValue
       $zip = [System.IO.Compression.ZipFile]::Open($dst, [System.IO.Compression.ZipArchiveMode]::Create)
       try {
@@ -524,7 +630,7 @@ function zipDirectory(dirPath, onProgress) {
           $entryName = "$baseName/$rel"
           try {
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Fastest) | Out-Null
-          } catch {}
+          } catch { $skipped++ }
           $done += $f.Length
           $now = [DateTime]::UtcNow
           if (($now - $lastT).TotalMilliseconds -ge 110) {
@@ -537,6 +643,7 @@ function zipDirectory(dirPath, onProgress) {
         $zip.Dispose()
       }
       [Console]::Out.WriteLine("P $total $total")
+      [Console]::Out.WriteLine("S $skipped")
       [Console]::Out.Flush()
     `;
 
@@ -547,6 +654,7 @@ function zipDirectory(dirPath, onProgress) {
       { windowsHide: true, env: { ...process.env, AD_SRC: dirPath, AD_DST: zipPath }, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     let buf = '';
+    let skipped = 0;
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
       buf += chunk;
@@ -554,6 +662,7 @@ function zipDirectory(dirPath, onProgress) {
       while ((idx = buf.indexOf('\n')) !== -1) {
         const line = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 1);
+        if (line.startsWith('S ')) skipped = Number(line.slice(2)) || 0;
         if (line.startsWith('P ') && onProgress) {
           const parts = line.split(' ');
           const done = Number(parts[1]) || 0;
@@ -568,7 +677,7 @@ function zipDirectory(dirPath, onProgress) {
     });
     proc.on('close', (code) => {
       if (code !== 0 || !fs.existsSync(zipPath)) return reject(new Error('ZIP oluşturulamadı'));
-      resolve(zipPath);
+      resolve({ zipPath, skipped });
     });
     proc.on('error', reject);
   });
@@ -577,17 +686,24 @@ function zipDirectory(dirPath, onProgress) {
 function sendCorner(ev) {
   if (!cornerWin || cornerWin.isDestroyed()) return;
   if (!cornerVisible) {
+    if (winBridge && winBridge.fullscreen) return; // film/oyun/sunum üstüne çıkma
     cornerVisible = true;
     positionCornerWindow();
     cornerWin.showInactive();
     cornerWin.setAlwaysOnTop(true, 'screen-saver');
   }
+  updateCornerMouse();
   cornerWin.webContents.send('corner:event', ev);
 }
 
 // ------------------------------------------------------------------ IPC
 function registerIpc() {
   ipcMain.on('flight:near', () => {});
+
+  ipcMain.on('approval:resolve', (e, id, ok) => {
+    if (!approveWin || e.sender !== approveWin.webContents) return;
+    server.resolveApproval(String(id), ok === true);
+  });
 
   ipcMain.on('flight:arrived', (_e, fid) => {
     const f = flights.get(fid);
@@ -611,9 +727,10 @@ function registerIpc() {
 
   ipcMain.on('corner:drop-files', async (_e, paths) => {
     if (!Array.isArray(paths) || !server) return;
-    cornerBusy = true;
+    dropBusy = true;
     clearTimeout(cornerHideTimer);
     cornerHideTimer = null;
+    let skippedCount = 0;
     let sentCount = 0;
     for (const p of paths) {
       try {
@@ -632,7 +749,8 @@ function registerIpc() {
           }
         } else if (st.isDirectory()) {
           sendCorner({ type: 'busy', label: 'Hazırlanıyor…', sub: 'Hesaplanıyor', pct: 6 });
-          const zipPath = await zipDirectory(p, ({ pct, etaSec }) => {
+          const { zipPath, skipped } = await zipDirectory(p, ({ pct, etaSec }) => {
+            keepAwake();
             sendCorner({
               type: 'busy',
               label: `Hazırlanıyor %${pct}`,
@@ -641,6 +759,7 @@ function registerIpc() {
             });
           });
           server.offer(zipPath, true);
+          skippedCount += skipped;
           sentCount++;
           if (flightAllowed()) {
             sendFlight('send-out', {
@@ -655,15 +774,21 @@ function registerIpc() {
         console.error('[AirDrop] Gönderim hatası:', err);
       }
     }
-    cornerBusy = false;
+    dropBusy = false;
     if (sentCount > 0) {
+      const holdMs = skippedCount ? 4000 : 1000;
       sendSound('send');
-      sendCorner({ type: 'sent', count: sentCount, sub: 'Telefonunda hazır' });
-      cornerJustDroppedUntil = Date.now() + 1100;
-      hideCornerPortal(1000);
+      sendCorner({
+        type: 'sent',
+        count: sentCount,
+        sub: skippedCount ? `${skippedCount} dosya okunamadı` : 'Telefonunda hazır',
+      });
+      cornerJustDroppedUntil = Date.now() + holdMs + 100;
+      hideCornerPortal(holdMs);
     } else {
-      cornerJustDroppedUntil = 0;
-      hideCornerPortal(0);
+      sendCorner({ type: 'failed', label: 'Gönderilemedi', sub: 'Dosya okunamadı' });
+      cornerJustDroppedUntil = Date.now() + 2100;
+      hideCornerPortal(2000);
     }
   });
 }
@@ -682,7 +807,11 @@ app.whenReady().then(async () => {
   // Sade sabit çalışma ayarlarını garanti altına al
   const desktopDir = resolveDesktopDir();
   if (store.get('saveDir') !== desktopDir) store.set('saveDir', desktopDir);
-  if (store.get('requireApproval') !== false) store.set('requireApproval', false);
+  // Eski sürüm herkesi onaysız kaydediyordu: o izinler bir kez sıfırlanır, telefonlar yeniden onay ister
+  if (store.get('requireApproval') !== true) {
+    store.clearDevices();
+    store.set('requireApproval', true);
+  }
   if (store.get('clipShare') !== true) store.set('clipShare', true);
   if (store.get('clipShield') !== true) store.set('clipShield', true);
 
@@ -694,15 +823,19 @@ app.whenReady().then(async () => {
     icons,
     helloExtra: () => {
       const extra = { theme: themeForPhone(store.get('theme')) };
-      if (lastClipText) extra.clip = lastClipText;
+      if (clip.shared) extra.clip = clip.shared;
       return extra;
     },
   });
 
   server.on('online-changed', () => rebuildTrayMenu());
-  server.on('state-changed', () => rebuildTrayMenu());
+  server.on('state-changed', () => { rebuildTrayMenu(); syncApproveWindow(); });
+  server.on('devices-changed', () => rebuildTrayMenu());
+  server.on('approvals-changed', () => syncApproveWindow());
+  server.on('progress', () => keepAwake());
   server.on('dl-progress', (info) => {
-    cornerBusy = true;
+    activeDownloads.add(info.tid);
+    keepAwake();
     clearTimeout(cornerHideTimer);
     cornerHideTimer = null;
     sendCorner({
@@ -712,12 +845,16 @@ app.whenReady().then(async () => {
       pct: info.pct,
     });
   });
-  server.on('dl-done', () => {
-    cornerBusy = false;
-    sendSound('send');
-    sendCorner({ type: 'sent', label: 'Telefona indi ✓', sub: 'Tamamlandı' });
-    cornerJustDroppedUntil = Date.now() + 950;
-    hideCornerPortal(880);
+  server.on('dl-done', (info) => {
+    activeDownloads.delete(info.tid);
+    if (info.ok) sendSound('send');
+    if (cornerBusy()) return; // diğer aktarımın ilerlemesi görünmeye devam etsin
+    sendCorner(info.ok
+      ? { type: 'sent', label: 'Telefona indi ✓', sub: 'Tamamlandı' }
+      : { type: 'failed', label: 'Yarıda kaldı', sub: 'Telefondan tekrar indir' });
+    const holdMs = info.ok ? 880 : 2500;
+    cornerJustDroppedUntil = Date.now() + holdMs + 70;
+    hideCornerPortal(holdMs);
   });
   server.on('live', (kind, d, dev) => handleLiveEvent(kind, d, dev));
 
@@ -745,8 +882,7 @@ app.whenReady().then(async () => {
   server.on('text', (text) => {
     const clean = String(text || '');
     if (!clean.trim()) return;
-    ownClipText = clean;
-    lastClipText = clean;
+    clip.setOwn(clean);
     clipboard.writeText(clean);
 
     const url = extractSafeUrl(clean);
@@ -761,6 +897,7 @@ app.whenReady().then(async () => {
   try {
     await server.start();
   } catch (err) {
+    serverFailed = true;
     console.error('[AirDrop] Sunucu başlatılamadı:', err);
   }
 
@@ -774,18 +911,23 @@ app.whenReady().then(async () => {
     } else {
       dragStartedOutsideCorner = false;
     }
+    // Bırakma anında kısa bekle ki drop olayı pencereye ulaşsın
+    clearTimeout(cornerMouseTimer);
+    cornerMouseTimer = setTimeout(updateCornerMouse, down ? 0 : 400);
   });
   winBridge.start();
 
   registerIpc();
   createFlightWindow();
   createCornerWindow();
+  createApproveWindow();
   createTray();
   startClipboardWatcher();
   startCornerWatcher();
 
   const relayoutDisplays = () => {
     positionCornerWindow();
+    if (approveWin && !approveWin.isDestroyed()) positionApproveWindow();
     if (flightWin && !flightWin.isDestroyed() && flightWin.isVisible()) {
       flightWin.setBounds(screen.getPrimaryDisplay().bounds);
     }

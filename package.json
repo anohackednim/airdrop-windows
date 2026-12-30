@@ -1,7 +1,7 @@
 {
   "name": "airdrop",
   "version": "1.0.0",
-  "description": "AirDrop — Güvenli, %100 yerel ağ, uçtan uca şifreli telefon-PC Dinamik Ada dosya ve pano aktarımı.",
+  "description": "AirDrop — %100 yerel ağda, PC onaylı telefon-PC dosya ve pano aktarımı.",
   "main": "src/main/index.js",
   "scripts": {
     "start": "electron .",

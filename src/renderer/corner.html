@@ -54,6 +54,11 @@
     background: radial-gradient(circle at 86% 18%, rgba(16, 185, 129, 0.52), rgba(6, 24, 24, 0.95) 72%);
     border-color: #10b981;
   }
+  .portal.failed {
+    opacity: 1;
+    background: radial-gradient(circle at 86% 18%, rgba(245, 158, 11, 0.42), rgba(30, 18, 8, 0.95) 72%);
+    border-color: #f59e0b;
+  }
   .ad-ic {
     width: 34px;
     height: 34px;
@@ -158,6 +163,7 @@
   });
 
   window.aero.onCornerEvent((ev) => {
+    if (ev.type !== 'close') portal.classList.remove('failed');
     if (ev.type === 'open') {
       portal.classList.remove('sent');
       pbar.classList.remove('on');
@@ -180,10 +186,16 @@
       pbar.classList.remove('on');
       lbl.textContent = ev.label || (ev.count > 1 ? `${ev.count} öğe gitti ✓` : 'Gönderildi ✓');
       sub.textContent = ev.sub || 'Telefonunda hazır';
+    } else if (ev.type === 'failed') {
+      portal.classList.remove('hot', 'sent');
+      portal.classList.add('show', 'failed');
+      pbar.classList.remove('on');
+      lbl.textContent = ev.label;
+      sub.textContent = ev.sub;
     } else if (ev.type === 'close') {
       dragDepth = 0;
       pbar.classList.remove('on');
-      portal.classList.remove('show', 'hot', 'sent');
+      portal.classList.remove('show', 'hot', 'sent', 'failed');
     }
   });
 })();
