@@ -67,33 +67,61 @@ function showView(which) {
   $('mainView').classList.toggle('hidden', which !== 'main');
 }
 
+let pcName = '';
+let offlineTimer;
 function setStatus(on) {
-  const light = $('statusLight');
-  if (!light) return;
-  light.classList.toggle('on', Boolean(on));
-  light.classList.toggle('off', !on);
+  $('status').classList.toggle('on', Boolean(on));
+  $('status').classList.toggle('off', !on);
+  $('statusText').textContent = on ? (pcName || 'Bağlı') : 'Bağlanıyor…';
+  clearTimeout(offlineTimer);
+  offlineTimer = null;
+  if (on) $('offline').classList.add('hidden');
+}
+/** Kısa kopmalarda uyarı gösterme; 5 sn sürerse ne yapılacağını söyle. */
+function noteOffline() {
+  if (offlineTimer || !$('offline').classList.contains('hidden')) return;
+  offlineTimer = setTimeout(() => {
+    offlineTimer = null;
+    $('statusText').textContent = 'Bağlı değil';
+    $('offline').classList.remove('hidden');
+  }, 5000);
 }
 
-let flyPillTimer;
-function showFlyPill(msg, isGot = false, autoHideMs = 0) {
-  const pill = $('flyPill');
-  const txt = $('flyPillText');
-  if (!pill || !txt) return;
-  clearTimeout(flyPillTimer);
-  if (!msg) {
-    pill.classList.add('hidden');
-    pill.classList.remove('got');
+// Aynı anda giden tüm dosyaların ortak ilerlemesi
+const xfer = { items: new Map(), sent: 0, hideTimer: null };
+function xferStart(id, file) {
+  xfer.items.set(id, { name: file.name || 'dosya', size: Math.max(1, file.size), got: 0, done: false });
+  drawXfer();
+}
+function xferProgress(id, got) {
+  const it = xfer.items.get(id);
+  if (!it) return;
+  it.got = Math.min(it.size, got);
+  drawXfer();
+}
+function xferEnd(id, ok) {
+  const it = xfer.items.get(id);
+  if (!it) return;
+  if (ok) { it.done = true; it.got = it.size; xfer.sent++; } else xfer.items.delete(id);
+  drawXfer();
+}
+function drawXfer() {
+  clearTimeout(xfer.hideTimer);
+  const all = [...xfer.items.values()];
+  const active = all.filter((i) => !i.done);
+  $('xfer').classList.toggle('hidden', !all.length);
+  $('xfer').classList.toggle('done', Boolean(all.length) && !active.length);
+  if (!all.length) return;
+  if (!active.length) {
+    $('xferText').textContent = xfer.sent > 1 ? xfer.sent + ' dosya gönderildi' : 'Gönderildi';
+    $('xferBar').style.transform = 'scaleX(1)';
+    xfer.items.clear();
+    xfer.hideTimer = setTimeout(() => { xfer.sent = 0; $('xfer').classList.add('hidden'); }, 2200);
     return;
   }
-  txt.textContent = msg;
-  pill.classList.toggle('got', Boolean(isGot));
-  pill.classList.remove('hidden');
-  if (autoHideMs > 0) {
-    flyPillTimer = setTimeout(() => {
-      pill.classList.add('hidden');
-      pill.classList.remove('got');
-    }, autoHideMs);
-  }
+  const part = all.reduce((s, i) => s + i.got, 0) / all.reduce((s, i) => s + i.size, 0);
+  $('xferText').textContent = (active.length > 1 ? active.length + ' dosya' : active[0].name) + ' gönderiliyor, %' + Math.floor(part * 100);
+  $('xferBar').style.transform = `scaleX(${part})`;
 }
 
 function applyTheme(th) {
@@ -377,7 +405,7 @@ link.on('paired', (m) => {
   $('joinCode').classList.add('hidden');
   $('joinBtn').disabled = false;
   $('joinBtn').textContent = 'Bağlantı İzni İste';
-  setStatus(false, 'Şifreli oturum açılıyor…');
+  setStatus(false);
   haptic('land');
   // Sunucudan "ok" paketi gelmezse yedek olarak auth gönder
   setTimeout(() => {
@@ -418,6 +446,7 @@ link.on('no', (m) => {
 });
 
 link.on('ok', (m) => {
+  pcName = m.name || '';
   applyTheme(m.theme);
   showView('main');
   layout();
@@ -427,7 +456,10 @@ link.on('ok', (m) => {
 });
 
 link.on('down', () => {
-  setStatus(false);
+  if ($('offline').classList.contains('hidden')) {
+    if (!offlineTimer) setStatus(false);
+    noteOffline();
+  }
   $('joinBtn').disabled = false;
   $('joinBtn').textContent = 'Bağlantı İzni İste';
   for (const id of Object.keys(downloads)) {
@@ -442,7 +474,7 @@ link.on('theme', (m) => applyTheme(m.theme));
 link.on('offer', (m) => {
   addInbox(m.file, true);
   showIncomingDrop(m.file);
-  toast('📥 Bilgisayardan geldi: ' + m.file.name);
+  toast('Bilgisayardan geldi: ' + m.file.name);
   haptic('land');
 });
 link.on('clip', (m) => showClip(m.text));
@@ -461,12 +493,16 @@ $('clipCopy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(clipText); ok = true; } catch {
     const ta = document.createElement('textarea');
     ta.value = clipText;
+    ta.readOnly = true;
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px';
     document.body.appendChild(ta);
     ta.select();
+    ta.setSelectionRange(0, clipText.length);
     try { ok = document.execCommand('copy'); } catch {}
     ta.remove();
   }
-  if (ok) { toast('✓ Panoya kopyalandı'); haptic('tick'); }
+  toast(ok ? 'Panoya kopyalandı' : 'Kopyalanamadı');
+  haptic(ok ? 'tick' : 'error');
 });
 
 // ------------------------------------------------------------------ Bilgisayardan Gelenler & Galeri Önizleme
@@ -474,14 +510,17 @@ let inbox = [];
 const mediaCache = {}; // id -> { blob, url, file, kind: 'image'|'video', name, size }
 let activeGalleryItem = null;
 
-const isMediaItem = (it) => isImage(it) || isVideo(it);
+// Büyük videolar belleğe alınmaz, normal dosya gibi iner
+const MAX_PREVIEW = 45 * 1024 * 1024;
+const isMediaItem = (it) => (isImage(it) || isVideo(it)) && (it.size || 0) <= MAX_PREVIEW;
+const canShareFiles = (file) => Boolean(navigator.canShare && navigator.canShare({ files: [file] }));
 
 function renderInbox(items) {
   inbox = items.slice(0, 30);
   drawInbox();
   // Gelen fotoğraf/videoları arka planda hemen indir ki küçük önizleme ve tek dokunuşla galeri hazır olsun
   for (const it of inbox.slice(0, 8)) {
-    if (isMediaItem(it) && !mediaCache[it.id] && (it.size || 0) <= 45 * 1024 * 1024) {
+    if (isMediaItem(it) && !mediaCache[it.id]) {
       prefetchMedia(it);
     }
   }
@@ -490,14 +529,14 @@ function renderInbox(items) {
 function addInbox(f, fresh) {
   inbox = [f, ...inbox.filter((x) => x.id !== f.id)].slice(0, 30);
   drawInbox(fresh ? f.id : null);
-  if (isMediaItem(f) && !mediaCache[f.id] && (f.size || 0) <= 45 * 1024 * 1024) {
+  if (isMediaItem(f) && !mediaCache[f.id]) {
     prefetchMedia(f);
   }
 }
 
 function drawInbox(freshId) {
   const box = $('inbox');
-  $('inboxWrap').classList.toggle('hidden', !inbox.length);
+  $('inboxEmpty').classList.toggle('hidden', inbox.length > 0);
   box.innerHTML = '';
   for (const it of inbox) {
     const cached = mediaCache[it.id];
@@ -520,7 +559,7 @@ function drawInbox(freshId) {
         else downloadFile(it, false);
       });
     }
-    const btnText = isMed ? (cached ? 'Aç' : 'Yükleniyor…') : 'İndir';
+    const btnText = isMed ? 'Aç' : 'İndir';
     a.innerHTML = `<div class="ic"></div><div class="tx"><b></b><span></span></div><div class="dl">${btnText}</div>`;
     const ic = a.querySelector('.ic');
     if (cached && cached.kind === 'image') {
@@ -634,10 +673,10 @@ function prefetchMedia(it) {
 
 async function saveBlobToDevice(entry) {
   if (!entry) return;
-  if (navigator.canShare && navigator.canShare({ files: [entry.file] })) {
+  if (canShareFiles(entry.file)) {
     try {
       await navigator.share({ files: [entry.file] });
-      toast('✓ Galeriye kaydedildi');
+      toast('Paylaşıldı');
       return;
     } catch (err) {
       if (err && err.name === 'AbortError') return;
@@ -676,6 +715,8 @@ async function openInGallery(it) {
   }
   if (!entry) return toast('Yüklenemedi');
   activeGalleryItem = entry;
+  const share = canShareFiles(entry.file);
+  $('galSave').textContent = share ? 'Kaydet' : 'İndir';
   $('galTitle').textContent = entry.name;
   $('galSub').textContent = human(entry.size || entry.blob.size);
   const body = $('galBody');
@@ -685,7 +726,7 @@ async function openInGallery(it) {
     img.src = entry.url;
     img.alt = entry.name;
     body.appendChild(img);
-    $('galHint').innerHTML = 'Fotoğrafa basılı tutup <b>“Fotoğraflara Kaydet”</b> diyebilirsin';
+    $('galHint').textContent = 'Galeriye eklemek için fotoğrafa basılı tut, sonra “Fotoğraflara Kaydet”i seç.';
   } else {
     const v = document.createElement('video');
     v.src = entry.url;
@@ -693,7 +734,9 @@ async function openInGallery(it) {
     v.playsInline = true;
     v.autoplay = true;
     body.appendChild(v);
-    $('galHint').innerHTML = 'Sağ üstten <b>Galeriye Kaydet</b> ile videoyu iPhone galerine ekleyebilirsin';
+    $('galHint').textContent = share
+      ? 'Galeriye eklemek için Kaydet’e bas, sonra “Videoyu Kaydet”i seç.'
+      : 'Galeriye eklemek için önce indir, sonra Dosyalar’da Paylaş → “Videoyu Kaydet”i seç.';
   }
   $('galleryModal').classList.remove('hidden');
 }
@@ -757,12 +800,16 @@ link.on('dlend', async (m) => {
 
 // ------------------------------------------------------------------ Dosya Seçme & Kart Yığını
 let queue = [];
-$('pick').addEventListener('click', () => $('file').click());
-$('file').addEventListener('change', (e) => {
-  for (const f of e.target.files) addCard(f);
-  e.target.value = '';
-  layout();
-});
+$('pickMedia').addEventListener('click', () => $('fileMedia').click());
+$('pickFile').addEventListener('click', () => $('file').click());
+$('addMore').addEventListener('click', () => $('file').click());
+for (const id of ['file', 'fileMedia']) {
+  $(id).addEventListener('change', (e) => {
+    for (const f of e.target.files) addCard(f);
+    e.target.value = '';
+    layout();
+  });
+}
 window.addEventListener('paste', (e) => {
   const files = [...(e.clipboardData?.files || [])];
   if (files.length) { files.forEach(addCard); layout(); }
@@ -792,6 +839,18 @@ function addCard(file) {
     el.querySelector('.sz').textContent = human(file.size);
   }
   const item = { file, url, el };
+  const rm = document.createElement('button');
+  rm.type = 'button';
+  rm.className = 'rm';
+  rm.setAttribute('aria-label', 'Vazgeç: ' + (file.name || 'dosya'));
+  rm.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+  rm.addEventListener('click', () => {
+    queue = queue.filter((q) => q !== item);
+    el.remove();
+    URL.revokeObjectURL(url);
+    layout();
+  });
+  el.appendChild(rm);
   item.prev = makePreview(file).catch(() => null);
   queue.push(item);
   $('stack').appendChild(el);
@@ -800,14 +859,19 @@ function addCard(file) {
 
 function layout() {
   const n = queue.length;
-  $('pick').classList.toggle('hidden', n > 0);
-  $('hint').classList.toggle('show', n > 0);
-  $('deckbar').classList.toggle('hidden', n < 2);
-  $('count').textContent = n + ' dosya hazır';
+  // Seçim varken yalnızca gönderme görünür; son kart uçup bitene kadar düzen değişmez
+  const sending = n > 0 || $('stack').childElementCount > 0;
+  $('mainView').classList.toggle('sending', sending);
+  $('pick').classList.toggle('hidden', sending);
+  $('dock').classList.toggle('hidden', sending);
+  $('sendbar').classList.toggle('hidden', !sending);
+  $('stage').classList.toggle('hidden', !sending);
+  if (n) $('sendAll').textContent = n > 1 ? n + ' dosyayı gönder' : 'Gönder';
   queue.forEach((it, i) => {
     const el = it.el;
     if (el.dataset.flying) return;
     el.style.zIndex = String(100 - i);
+    el.classList.toggle('top', i === 0);
     const d = Math.min(i, 3);
     el.style.transition = 'transform .42s cubic-bezier(.2,1.3,.4,1), opacity .28s';
     el.style.transform = `translate(-50%, -50%) translateY(${d * 14}px) scale(${1 - d * 0.05}) rotate(${i ? (i % 2 ? 2.5 : -2.5) * d : 0}deg)`;
@@ -861,7 +925,7 @@ function bindCard(item) {
   let x0 = 0, y0 = 0, dx = 0, dy = 0, pts = [], active = false, hot = false;
 
   el.addEventListener('pointerdown', (e) => {
-    if (queue[0] !== item || el.dataset.flying) return;
+    if (queue[0] !== item || el.dataset.flying || e.target.closest('.rm')) return;
     active = true; hot = false;
     el.setPointerCapture(e.pointerId);
     x0 = e.clientX; y0 = e.clientY; dx = dy = 0;
@@ -955,17 +1019,27 @@ function fling(item, dx, dy, vx, vy) {
     setTimeout(() => $('flash').classList.remove('on'), 70);
     burst(rect.left + rect.width / 2, 10, 18);
   }, dur * 0.72);
+  setTimeout(() => { el.remove(); layout(); }, dur + 40);
   layout();
   if (item.live) { link.send({ a: 'drop', id: item.fid }); item.live = false; }
-  uploadFile(item, dur);
+  uploadFile(item);
 }
 
-$('flingAll').addEventListener('click', async () => {
+let sendingAll = false;
+$('sendAll').addEventListener('click', async () => {
   const n = queue.length;
-  if (n < 2 || !link.ready) return;
-  link.send({ a: 'batch', n });
-  while (queue.length) {
-    const item = queue[0];
+  if (!n || sendingAll) return;
+  if (!link.ready) {
+    link.ensureAlive();
+    toast('Bilgisayara bağlı değil');
+    return;
+  }
+  sendingAll = true;
+  if (n > 1) link.send({ a: 'batch', n });
+  // Yalnızca basıldığı andaki kartlar: başarısız olup geri dönen dosya döngüye girmesin
+  for (const item of [...queue]) {
+    if (!queue.includes(item)) continue;
+    if (!link.ready) break;
     liveStart(item);
     if (item.live) {
       const p = await Promise.race([item.prev, sleep(600)]);
@@ -974,6 +1048,7 @@ $('flingAll').addEventListener('click', async () => {
     fling(item, (Math.random() - 0.5) * 60, -300, (Math.random() - 0.5) * 0.4, -1.4);
     await sleep(420);
   }
+  sendingAll = false;
 });
 
 // ------------------------------------------------------------------ Dosya Gönderimi (Hızlı HTTP Akışı + Şifreli Yedek)
@@ -989,12 +1064,11 @@ link.on('down', () => {
   }
 });
 
-async function uploadFile(item, dur) {
+async function uploadFile(item) {
   if (item.sent) return;
   item.sent = true;
   const { file } = item;
   const id = item.fid || rid();
-  const t0 = Date.now();
   const u = (uploads[id] = { acked: 0, ulUrl: '', xhr: null });
   const result = new Promise((resolve) => {
     let started = false;
@@ -1004,9 +1078,7 @@ async function uploadFile(item, dur) {
       resolve('go');
     };
     u.tick = () => {
-      if (Date.now() - t0 > dur && file.size > 0) {
-        showFlyPill('%' + Math.round((u.acked / file.size) * 100));
-      }
+      xferProgress(id, u.acked);
       if (u.wake) u.wake();
     };
     u.done = (ok, m) => {
@@ -1026,6 +1098,7 @@ async function uploadFile(item, dur) {
     return failUpload(item, u.finished && u.finished.m.why === 'size' ? 'Dosya çok büyük' : 'Gönderilemedi');
   }
 
+  xferStart(id, file);
   if (u.ulUrl) {
     await new Promise((resolveDone) => {
       const xhr = new XMLHttpRequest();
@@ -1034,9 +1107,7 @@ async function uploadFile(item, dur) {
       xhr.upload.onprogress = (e) => {
         if (!e.lengthComputable) return;
         u.acked = e.loaded;
-        if (Date.now() - t0 > dur && file.size > 0) {
-          showFlyPill('%' + Math.min(100, Math.round((e.loaded / file.size) * 100)));
-        }
+        xferProgress(id, e.loaded);
       };
       const settle = (ok, m = {}) => {
         if (!u.finished) u.finished = { ok, m };
@@ -1074,10 +1145,8 @@ async function uploadFile(item, dur) {
   delete uploads[id];
   item.el.remove();
   URL.revokeObjectURL(item.url);
-  if (u.finished.ok) {
-    showFlyPill('✓ Gönderildi', true, 1600);
-  } else {
-    showFlyPill('');
+  xferEnd(id, u.finished.ok);
+  if (!u.finished.ok) {
     const why = u.finished.m && u.finished.m.why;
     failUpload(item, why === 'write' ? 'Bilgisayara yazılamadı, disk dolu olabilir' : 'Gönderilemedi, tekrar dene', true);
   }
@@ -1176,9 +1245,9 @@ link.on('pdrop', (m) => {
 function placeIncoming(p, animate) {
   const card = inc.card;
   const h = card.offsetHeight || 380;
-  const stageTop = $('stage').getBoundingClientRect().top;
+  const stageTop = inc.el.getBoundingClientRect().top;
   const y = -stageTop - h + Math.max(-0.2, p) * h;
-  const centerY = y + h / 2 - $('stage').clientHeight / 2;
+  const centerY = y + h / 2 - inc.el.clientHeight / 2;
   card.style.transition = animate ? 'transform .4s cubic-bezier(.5,0,.7,.4)' : 'transform .06s linear';
   card.style.transform = `translate(-50%, -50%) translateY(${centerY}px)`;
 }
@@ -1225,7 +1294,7 @@ link.on('done', (m) => {
   if (!m.ref || !pendingTexts.has(m.ref)) return;
   pendingTexts.delete(m.ref);
   $('textIn').value = '';
-  toast('✓ Bilgisayar panosuna kopyalandı');
+  toast('Bilgisayara gönderildi');
   haptic('tick');
 });
 
@@ -1235,7 +1304,7 @@ $('textForm').addEventListener('submit', (e) => {
   if (!t) return;
   if (!link.ready) {
     link.ensureAlive();
-    return toast('Bağlantı yok');
+    return toast('Bilgisayara bağlı değil');
   }
   const ref = rid();
   pendingTexts.add(ref);
@@ -1244,7 +1313,9 @@ $('textForm').addEventListener('submit', (e) => {
 });
 
 // ------------------------------------------------------------------ Başlat (Direkt ana ekran)
+$('status').addEventListener('click', () => link.ensureAlive());
 showView('main');
 setStatus(false);
+noteOffline();
 layout();
 link.connect();
